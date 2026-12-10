@@ -28,10 +28,11 @@
 #define DISPLAY_128x64
 
 /*
-  Encoder resolution: counts per output step (lower = finer).
-  2 = half quadrature cycle per step; 4 = full cycle; 1 = maximum resolution.
+  Encoder: one step per detent. The encoder passes through all 4 quadrature
+  states per detent; a step is counted when it comes to rest in the detent
+  state again, after having moved at least half way (2 states).
 */
-#define ENCODER_THRESHOLD 2
+#define ENCODER_MIN_TRANSITIONS 2
 
 
 #ifdef DISPLAY_128x64
@@ -111,7 +112,7 @@ bool bWaitSyncStop_old = false;
 
 
 
-#define VERSION "3.60"
+#define VERSION "3.61"
 #define DEMUX_PIN A0
 
 #define SYNC_TX_PIN A2
@@ -177,8 +178,10 @@ uint8_t DISPLAYUPDATE_BLINKER_OFF = 3;
 uint8_t DISPLAYUPDATE_BPM = 4;
 uint8_t iUpdateDisplayMode = DISPLAYUPDATE_NONE;
 
-uint8_t encoder0State = 0;  // 2-bit: bit0=A, bit1=B
-int8_t  encoder0Accum = 0;  // quadrature accumulator
+volatile uint8_t encoder0State = 0;  // 2-bit: bit1=A, bit0=B (written in sampleEncoder ISR)
+volatile int8_t  encoder0Accum = 0;  // transitions since last detent (written in encoder ISR)
+uint8_t encoder0RestState = 0;        // pin state at a detent, read at startup
+volatile int8_t  encoder0Steps = 0;  // detent steps not yet handled by loop()
 
 bool bFadePreset = true;
 
@@ -289,6 +292,7 @@ void setup() {
 
   initClock();
   processModeSwitch();
+  startEncoderSampling();
 
   #ifdef V3_PCB_0125
     pinMode(SYNC_START_STOP, OUTPUT);
@@ -495,29 +499,11 @@ void loop() {
         setGlobalBPM(fBPM_Cache);
       }
     } else if (iConfigChangeMode == CONFIGCHANGE_QRS) {
-      if (iEncoder < 0) {
-        if (iQuantizeRestartOffset > 1) {
-          iQuantizeRestartOffset += iEncoder;
-          iUpdateDisplayMode = DISPLAYUPDATE_ALL;
-        }
-      } else if (iEncoder > 0) {
-        if (iQuantizeRestartOffset < INTERNAL_PPQN - 0) {
-          iQuantizeRestartOffset += iEncoder;
-          iUpdateDisplayMode = DISPLAYUPDATE_ALL;
-        }
-      }
+      iQuantizeRestartOffset = constrain((int)iQuantizeRestartOffset + iEncoder, 1, INTERNAL_PPQN);
+      iUpdateDisplayMode = DISPLAYUPDATE_ALL;
     } else if (iConfigChangeMode == CONFIGCHANGE_CLOCKDIVIDER) {
-      if (iEncoder < 0) {
-        if(iClockDividerIndex>0){
-          iClockDividerIndex--;
-        }
-        iUpdateDisplayMode = DISPLAYUPDATE_ALL;
-      } else if (iEncoder > 0) {
-        if(iClockDividerIndex<CLOCKDIVIDERSTEPS-1){
-          iClockDividerIndex++;
-        }
-        iUpdateDisplayMode = DISPLAYUPDATE_ALL;
-      }
+      iClockDividerIndex = constrain((int)iClockDividerIndex + iEncoder, 0, CLOCKDIVIDERSTEPS - 1);
+      iUpdateDisplayMode = DISPLAYUPDATE_ALL;
     } else if (iConfigChangeMode == CONFIGCHANGE_BRIGHTNESS) {
       int newVal = (int)LED_ON + iEncoder*10;
       if (newVal < LED_MINBRIGHT) newVal = LED_MINBRIGHT;
@@ -783,9 +769,11 @@ void fadePreset(uint8_t pPresetID){
 void readMux() {
   // loop through channels 0 - 15
   for (byte i = 0; i < 16; i++) {
+    // The encoder ISR also switches the mux: select + read must not be split.
+    noInterrupts();
     mux.channel(i);
-    int val = digitalRead(DEMUX_PIN);  // Read analog value
-    muxValue[i] = val;
+    muxValue[i] = digitalRead(DEMUX_PIN);
+    interrupts();
   }
 }
 
@@ -1302,28 +1290,59 @@ uint8_t getClockDividerIndexFromEeprom() {
 // Full quadrature state-table decoder. Uses both A and B on every poll so direction
 // is determined from the state pair, not from sampling B at A's edge.
 // Invalid transitions (bouncing, missed polls) contribute 0.
-int queryEncoder() {
-  static const int8_t enc_table[16] = {
-  //  00  01  10  11  <- curr (bit0=A, bit1=B)
-      0,  1, -1,  0,  // prev=00
-     -1,  0,  0,  1,  // prev=01
-      1,  0,  0, -1,  // prev=10
-      0, -1,  1,  0   // prev=11
-  };
+// Encoder is sampled at ~1 kHz from the Timer0 compare-B interrupt (Timer0
+// already runs for millis(); compare B is unused). Polling it only once per
+// loop() missed steps whenever the loop was busy, e.g. redrawing the display.
+static const int8_t enc_table[16] = {
+//  00  01  10  11  <- curr (bit1=A, bit0=B)
+    0,  1, -1,  0,  // prev=00
+   -1,  0,  0,  1,  // prev=01
+    1,  0,  0, -1,  // prev=10
+    0, -1,  1,  0   // prev=11
+};
 
-  uint8_t currState = (muxValue[ENCODERPINA] ? 2 : 0) | (muxValue[ENCODERPINB] ? 1 : 0);
-  encoder0Accum += enc_table[(encoder0State << 2) | currState];
+uint8_t readEncoderPins() {
+  mux.channel(ENCODERPINA);
+  uint8_t a = digitalRead(DEMUX_PIN);
+  mux.channel(ENCODERPINB);
+  uint8_t b = digitalRead(DEMUX_PIN);
+  return (a ? 2 : 0) | (b ? 1 : 0);
+}
+
+void startEncoderSampling() {
+  noInterrupts();
+  encoder0State = readEncoderPins();
+  encoder0RestState = encoder0State;  // the knob sits in a detent at power-up
+  encoder0Accum = 0;
+  encoder0Steps = 0;
+  OCR0B = 128;              // fire halfway between millis() overflow interrupts
+  TIFR0 = _BV(OCF0B);       // drop a stale flag
+  TIMSK0 |= _BV(OCIE0B);
+  interrupts();
+}
+
+ISR(TIMER0_COMPB_vect) {
+  uint8_t currState = readEncoderPins();
+  int8_t acc = encoder0Accum + enc_table[(encoder0State << 2) | currState];
   encoder0State = currState;
-
-  int iReturn = 0;
-  if (encoder0Accum >= ENCODER_THRESHOLD) {
-    iReturn = 1;
-    encoder0Accum -= ENCODER_THRESHOLD;
-  } else if (encoder0Accum <= -ENCODER_THRESHOLD) {
-    iReturn = -1;
-    encoder0Accum += ENCODER_THRESHOLD;
+  if (currState == encoder0RestState) {
+    // back in a detent: one step if it moved far enough, then re-sync
+    int8_t steps = encoder0Steps;
+    if (acc >= ENCODER_MIN_TRANSITIONS && steps < 100) steps++;
+    else if (acc <= -ENCODER_MIN_TRANSITIONS && steps > -100) steps--;
+    encoder0Steps = steps;
+    acc = 0;
   }
-  return iReturn;
+  encoder0Accum = acc;
+}
+
+// Returns the number of steps (signed) turned since the last call.
+int queryEncoder() {
+  noInterrupts();
+  int steps = encoder0Steps;
+  encoder0Steps = 0;
+  interrupts();
+  return steps;
 }
 
 void clearDisplay() {
