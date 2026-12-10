@@ -1,5 +1,10 @@
 This is the changelog of the clockbox v3. Official version started at version 3.47 so don't worry to find little to no information prior to this.
 
+## v3.60
+Add nudge: hold TAP and press PRESET 1 / PRESET 3 to run the clock 5% slower / faster.
+Fix display flicker, LED 5 lighting up without MIDI input and internal clock running too fast.
+Smaller firmware (lighter LED driver, no String usage).
+
 ## v3.55
 Improve encoder behaviour
 
