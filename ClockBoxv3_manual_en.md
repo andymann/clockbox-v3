@@ -16,6 +16,7 @@ With ClockBox v3, syncing is no longer a problem.
 - 1 MIDI IN / OUT via USB
 - CV/Gate sync output
 - 3 tempo presets with optional smooth fade
+- Nudge: temporarily run ±5% to match a track by ear
 - Quantized Restart (QRS)
 - 4 clock modes (2 standalone / 2 follow-mode)
 - Open source
@@ -72,6 +73,16 @@ By default the device is set to **QRS Stop Start** mode — the go-to mode for m
 Hold the **encoder button** and click **PRESET 1**, **2**, or **3**. The LEDs flash red to confirm the new value has been saved.
 
 Three preset slots are available. Each stores a single BPM value.
+
+### Nudge
+
+Briefly speed up or slow down the clock to line it up with a track by ear, e.g. when beat-matching against a turntable or another device.
+
+1. Press and hold **TAP**.
+2. While holding TAP, press and hold **PRESET 1** to run the clock **5% slower** (nudge −), or **PRESET 3** to run it **5% faster** (nudge +).
+3. Release either button and the clock returns to the previous tempo.
+
+The display shows the nudged tempo while the nudge is active. While TAP is held, PRESET 1 and PRESET 3 act as nudge buttons only: they don't recall or fade to a preset. Nudge works in the standalone modes (**QRS Stop Start**, **QRS Start**); in the follow modes the tempo comes from the external clock.
 
 ### QRS: Quantized Restart
 
@@ -307,5 +318,6 @@ Find sourcecode, diagrams, etc at [https://github.com/Andymann/clockbox-v3](http
 | 1.0 | finetune views and descriptions |
 | 1.1 | remove reset-procedure |
 | 1.2 | add instructions for firmware update |
+| 1.3 | add nudge |
 
 ---

@@ -5,9 +5,9 @@
 
 #include <light_CD74HC4067.h>
 #include "TapTempo.h"  // Note the quotation marks. Because it's in the same folder as the code itself. Get it, e.g. from https://github.com/Andymann/ArduinoTapTempo
-#include <uClock.h>
+#include <uClock.h> // FORCE 2.1.0
 #include <Button2.h>  // FORCE 2.2.4
-#include <Adafruit_NeoPixel.h>
+#include "TinyPixels.h"  // minimal WS2812 driver, replaces Adafruit_NeoPixel
 #include "MIDIUSB.h"
 #include <EEPROM.h>
 #include <Wire.h>
@@ -93,7 +93,7 @@ uint8_t latchPin = 19;
 uint8_t clockPin = 5;
 uint8_t dataPin = 4;
 uint8_t numOfRegisters = 2;
-byte* registerState;
+byte registerState[2];
 
 bool bWaitSyncStop = false;
 bool bWaitSyncStop_old = false;
@@ -111,7 +111,7 @@ bool bWaitSyncStop_old = false;
 
 
 
-#define VERSION "3.55"
+#define VERSION "3.60"
 #define DEMUX_PIN A0
 
 #define SYNC_TX_PIN A2
@@ -126,7 +126,7 @@ uint8_t LED_ON = 50;  // LED brightness, adjustable 100-200 via brightness mode
 #define LED_OFF 0
 #define LED_MAXBRIGHT 200
 #define LED_MINBRIGHT 10
-Adafruit_NeoPixel pixels(NUM_LEDS+1, DATA_PIN, NEO_GRB + NEO_KHZ800);
+TinyPixels<NUM_LEDS+1> pixels;  // data on DATA_PIN (D10 = PB6, fixed in TinyPixels.h)
 
 #define MIDI_CLOCK 0xF8
 #define MIDI_START 0xFA
@@ -155,7 +155,6 @@ Button2 btnHelper_PRESET3;
 
 uint8_t bpm_blink_timer = 1;
 float fBPM_Cache = 94.0;
-float fBPM_Sysex;
 bool bQuantizeRestartWaiting = false;
 uint8_t iMeasureCount = 0;
 
@@ -164,7 +163,12 @@ float fBPM_Preset2 = 100.0;
 float fBPM_Preset3 = 120.0;
 
 bool bIsPlaying = false;
-bool bNudgeActive = false;
+// Nudge: hold TAP, then hold PRESET1 (-5%) or PRESET3 (+5%). Standalone modes only.
+#define NUDGE_FACTOR 0.05
+int8_t iNudgeDir = 0;           // -1 = nudge-, +1 = nudge+, 0 = off
+float fBPM_BeforeNudge;         // tempo to return to when the nudge ends
+bool bPreset1IsNudge = false;   // current PRESET1 press started while TAP was held
+bool bPreset3IsNudge = false;   // current PRESET3 press started while TAP was held
 
 uint8_t DISPLAYUPDATE_NONE = 0;
 uint8_t DISPLAYUPDATE_ALL = 1;
@@ -201,6 +205,7 @@ int iTickCounter = 0;
 bool bFirmwareUpdateMode = false;
 bool bDisplayBlinker = false;
 bool bStaticContentDrawnOnce = false;
+uint8_t iDrawnScreen = 0xFF;  // screen layout currently on the OLED (0xFF = unknown, forces a full clear)
 
 uint8_t iBeatCounter = 0;
 uint8_t iBeatCounter_old = 255;
@@ -236,6 +241,7 @@ void setup() {
   btnHelper_PRESET1.setLongClickTime(1000);
   btnHelper_PRESET1.setClickHandler(preset1ClickHandler);
   btnHelper_PRESET1.setLongClickDetectedHandler(preset1LongclickHandler);
+  btnHelper_PRESET1.setPressedHandler(preset1PressedHandler);
 
   btnHelper_PRESET2.setButtonStateFunction(preset2ButtonStateHandler);
   btnHelper_PRESET2.begin(VIRTUAL_PIN, INPUT, false);
@@ -248,6 +254,7 @@ void setup() {
   btnHelper_PRESET3.setLongClickTime(1000);
   btnHelper_PRESET3.setClickHandler(preset3ClickHandler);
   btnHelper_PRESET3.setLongClickDetectedHandler(preset3LongclickHandler);
+  btnHelper_PRESET3.setPressedHandler(preset3PressedHandler);
 
 #ifdef DISPLAY_128x64
   Wire.begin();
@@ -331,7 +338,6 @@ void shiftRegisterWrite(int pin, bool state){
 #ifdef V3_PCB_0125
 void initShifRegisters(){
   //Initialize array
-	registerState = new byte[numOfRegisters];
 	for (size_t i = 0; i < numOfRegisters; i++) {
 		registerState[i] = 0;
 	}
@@ -347,7 +353,9 @@ void initClock() {
   // Inits the clock
   uClock.init();
   // Set the callback function for the clock output to send MIDI Sync message.
-  uClock.setPPQN(INTERNAL_PPQN);
+  // uClock 2.1.0 defaults to 96 PPQN; the callback must fire 24x per quarter note
+  // (MIDI clock rate, also required for CV/Gate). Without this the clock runs 4x too fast.
+  uClock.setPPQN(uClock.PPQN_24);
   uClock.setOnPPQN(ClockOutPPQN);
   //uClock.setOnSync24(ClockOutPPQN);
   // Set the callback function for MIDI Start and Stop messages.
@@ -393,6 +401,7 @@ void loop() {
   btnHelper_PRESET1.loop();
   btnHelper_PRESET2.loop();
   btnHelper_PRESET3.loop();
+  handleNudge();
 
   if ((muxValue[ENCODERCLICK] == 1) && (muxValue[STARTBUTTON] == 1)) {
     if (iConfigChangeMode == CONFIGCHANGE_NONE) {  // preventing loops when 2 buttons are pressed, using only one boolean for every mode switch
@@ -1037,6 +1046,7 @@ byte preset1ButtonStateHandler() {
 }
 
 void preset1ClickHandler(Button2& btn) {
+  if (bPreset1IsNudge) return;
   if ((iClockMode == CLOCKMODE_STANDALONE_A) || (iClockMode == CLOCKMODE_STANDALONE_B)) {
     if (muxValue[ENCODERCLICK] == 1) {
       fBPM_Preset1 = tapTempo.getBPM();
@@ -1056,6 +1066,7 @@ void preset1ClickHandler(Button2& btn) {
 }
 
 void preset1LongclickHandler(Button2& btn){
+  if (bPreset1IsNudge) return;
   if ((iClockMode == CLOCKMODE_STANDALONE_A) || (iClockMode == CLOCKMODE_STANDALONE_B)) {
     if (muxValue[ENCODERCLICK] == 0) {
       iNextPreset = NEXTPRESET_1;
@@ -1074,6 +1085,7 @@ void preset2LongclickHandler(Button2& btn){
 }
 
 void preset3LongclickHandler(Button2& btn){
+  if (bPreset3IsNudge) return;
   if ((iClockMode == CLOCKMODE_STANDALONE_A) || (iClockMode == CLOCKMODE_STANDALONE_B)) {
     if (muxValue[ENCODERCLICK] == 0) {
       iNextPreset = NEXTPRESET_3;
@@ -1123,6 +1135,7 @@ byte preset3ButtonStateHandler() {
 }
 
 void preset3ClickHandler(Button2& btn) {
+  if (bPreset3IsNudge) return;
   if ((iClockMode == CLOCKMODE_STANDALONE_A) || (iClockMode == CLOCKMODE_STANDALONE_B)) {
     if (muxValue[ENCODERCLICK] == 1) {
       fBPM_Preset3 = tapTempo.getBPM();
@@ -1152,12 +1165,19 @@ void setGlobalBPM(float f) {
 }
 
 void ledIndicateMeasure(int pMeasure) {
+  // Beat LEDs are 0..NUM_LEDS-1. LED NUM_LEDS (the 5th) is the MIDI-in indicator
+  // and must never be driven by the beat display.
+  if (pMeasure >= NUM_LEDS) return;
   if (bIsPlaying) {
     if (bQuantizeRestartWaiting) {
       pixels.setPixelColor(pMeasure, pixels.Color(LED_ON, LED_OFF, LED_ON));
     } else {
       if (pMeasure == 0) {
-        ledGreen();
+        // same as ledGreen(), but without its own show(): one frame per beat
+        pixels.clear();
+        for (int i = 0; i < NUM_LEDS; i++) {
+          pixels.setPixelColor(i, pixels.Color(LED_OFF, LED_ON, LED_OFF));
+        }
       } else {
         pixels.clear();
         pixels.setPixelColor(pMeasure, pixels.Color(LED_OFF, LED_OFF, LED_ON));
@@ -1310,6 +1330,7 @@ void clearDisplay() {
 #ifdef DISPLAY_128x64
   i2cDisplay.clear();
   bStaticContentDrawnOnce = false;
+  iDrawnScreen = 0xFF;
 #endif
 
 }
@@ -1330,35 +1351,54 @@ void showUpdateInfo() {
 }
 
 
-void nudgePlus(bool pOnOff) {
-  if (pOnOff) {
-    //if((iClockMode == CLOCKMODE_FOLLOW_24PPQN)||(iClockMode == CLOCKMODE_FOLLOW_48PPQN)||(iClockMode == CLOCKMODE_FOLLOW_72PPQN)||(iClockMode == CLOCKMODE_FOLLOW_96PPQN)){
-    fBPM_Sysex = fBPM_Cache;
-    //}
-    bNudgeActive = true;
-    fBPM_Cache *= 1.075;
-    setGlobalBPM(fBPM_Cache);
-
-    //}
-  } else {
-    bNudgeActive = false;
-    fBPM_Cache = fBPM_Sysex;
-    setGlobalBPM(fBPM_Cache);
-  }
+bool isStandalone() {
+  return (iClockMode == CLOCKMODE_STANDALONE_A) || (iClockMode == CLOCKMODE_STANDALONE_B);
 }
 
-void nudgeMinus(bool pOnOff) {
-  if (pOnOff) {
-    //fBPM_NudgeCache = tapTempo.getBPM(); //uClock.getTempo();
-    bNudgeActive = true;
-    fBPM_Sysex = fBPM_Cache;
-    fBPM_Cache *= 0.925;
-    setGlobalBPM(fBPM_Cache);
-  } else {
-    fBPM_Cache = fBPM_Sysex;
-    setGlobalBPM(fBPM_Cache);
-    bNudgeActive = false;
+// Physical TAP state. Don't use btnHelper_TAP.isPressed(): TAP is set up
+// active-low (so its tap handler fires on the physical press), which makes
+// isPressed() true while the button is released.
+bool isTapHeld() {
+  return muxValue[TAPBUTTON] == 1;
+}
+
+// A preset press is a nudge press if TAP is already held when it starts.
+// Its click / long-click handlers are then skipped, so no preset gets selected.
+void preset1PressedHandler(Button2& btn) {
+  bPreset1IsNudge = isTapHeld();
+}
+
+void preset3PressedHandler(Button2& btn) {
+  bPreset3IsNudge = isTapHeld();
+}
+
+// While TAP + PRESET1 / PRESET3 are held, run the clock 5% slower / faster.
+// Releasing either button returns to the tempo from before the nudge.
+void handleNudge() {
+  int8_t dir = 0;
+  if (isStandalone() && (iConfigChangeMode == CONFIGCHANGE_NONE) && isTapHeld()) {
+    if (bPreset1IsNudge && btnHelper_PRESET1.isPressed()) {
+      dir = -1;
+    } else if (bPreset3IsNudge && btnHelper_PRESET3.isPressed()) {
+      dir = 1;
+    }
   }
+  if (dir == iNudgeDir) return;
+
+  if (iNudgeDir == 0) {
+    fBPM_BeforeNudge = fBPM_Cache;  // nudge starts
+    // Pressing TAP to enter nudge counted as a tap. Start a fresh tap chain so
+    // the next TAP press (e.g. the next nudge) isn't measured against it.
+    tapTempo.resetTapChain();
+  }
+  if (dir == 0) {
+    fBPM_Cache = fBPM_BeforeNudge;  // nudge ends
+  } else {
+    fBPM_Cache = fBPM_BeforeNudge * (1.0 + dir * NUDGE_FACTOR);
+  }
+  setGlobalBPM(fBPM_Cache);
+  iNudgeDir = dir;
+  iUpdateDisplayMode = DISPLAYUPDATE_ALL;
 }
 
 
@@ -1366,7 +1406,7 @@ void nudgeMinus(bool pOnOff) {
 
 void showInfo_128x64(int pWaitMS) {
   i2cDisplay.setFont(ZevvPeep8x16);
-  i2cDisplay.clear();
+  clearDisplay();
   i2cDisplay.set2X();
   i2cDisplay.println("ClockBox");
   i2cDisplay.set1X();
@@ -1378,51 +1418,86 @@ void showInfo_128x64(int pWaitMS) {
   delay(pWaitMS);
 }
 
+// Prints the BPM as a whole number. The large font (Verdana_digits_24) has no
+// '.', and decimals would not fit at 2X anyway. Rounds like the old
+// String(float) display did (two decimals, then the integer part was visible).
+void printBPM(float f) {
+  i2cDisplay.print((uint16_t)(f + 0.005f));
+}
+
+// Draws a value at (pCol, current row) without clearing the screen first:
+// afterwards it blanks the columns left of pCol and from the end of the text
+// up to pEndCol, so leftovers of a previous, wider value disappear.
+void clearAroundValue(uint8_t pCol, uint8_t pEndCol) {
+  uint8_t r0 = i2cDisplay.row();
+  uint8_t r1 = r0 + i2cDisplay.fontRows() - 1;
+  if (i2cDisplay.col() <= pEndCol) {
+    i2cDisplay.clear(i2cDisplay.col(), pEndCol, r0, r1);
+  }
+  if (pCol > 0) {
+    i2cDisplay.clear(0, pCol - 1, r0, r1);
+  }
+}
+
+void drawBPM() {
+  i2cDisplay.setInvertMode(false);
+  i2cDisplay.setFont(Verdana_digits_24);
+  i2cDisplay.set2X();
+  i2cDisplay.setRow(0);
+  uint8_t col = (fBPM_Cache < 100) ? 30 : 15;
+  i2cDisplay.setCol(col);
+  printBPM(fBPM_Cache);
+  clearAroundValue(col, 111);  // cols 112+ hold the beat blinker
+}
+
+// Prints the bottom status line (display rows 6-7) one pixel lower than
+// SSD1306Ascii's 8-pixel row grid allows. ZevvPeep8x16 glyphs are 14 px tall
+// inside 16 px, so the 1 px shift still fits on screen. Expects ZevvPeep8x16
+// at 1X to be the current font (for letter spacing).
+void printBottomLine(const char* pText) {
+  uint8_t spacing = i2cDisplay.letterSpacing();
+  for (uint8_t page = 0; page < 2; page++) {
+    i2cDisplay.setCursor(1, 6 + page);
+    for (const char* p = pText; *p; p++) {
+      // fixed-width font: 6 header bytes, then 14 bytes per glyph (7 top, 7 bottom)
+      const uint8_t* glyph = ZevvPeep8x16 + 6 + 14 * (uint8_t)(*p - 0x20);
+      for (uint8_t c = 0; c < 7; c++) {
+        uint8_t top = pgm_read_byte(glyph + c);
+        uint8_t b = (page == 0) ? (uint8_t)(top << 1)
+                                : (uint8_t)((pgm_read_byte(glyph + 7 + c) << 1) | (top >> 7));
+        i2cDisplay.ssd1306WriteRamBuf(b);
+      }
+      for (uint8_t i = 0; i < spacing; i++) i2cDisplay.ssd1306WriteRamBuf(0);
+    }
+  }
+}
+
 void updateDisplay_128x64(bool pClearAll, bool pBLinkerOnOff, bool pClearBPM) {
-  if (pClearAll == true) {
+  // Only wipe the whole screen when the layout changes. Value updates
+  // (BPM, encoder edits, tempo fades) are drawn in place; a full clear on
+  // every update is what made the display flicker.
+  uint8_t screen = (iConfigChangeMode << 4) | iClockMode;
+  if (screen != iDrawnScreen) {
     clearDisplay();
+    iDrawnScreen = screen;
   }
   if ((iConfigChangeMode == CONFIGCHANGE_NONE) || (iConfigChangeMode == CONFIGCHANGE_MODE)) {
     if (iClockMode == CLOCKMODE_STANDALONE_A) {
-      // BPM
-      i2cDisplay.setInvertMode(false);
-      i2cDisplay.setFont(Verdana_digits_24);
-      i2cDisplay.set2X();
-      i2cDisplay.setRow(0);
-      if (fBPM_Cache < 100) {
-        i2cDisplay.setCol(30);
-      } else {
-        i2cDisplay.setCol(15);
-      }
-      i2cDisplay.print(String(fBPM_Cache));
+      drawBPM();
 
       i2cDisplay.setFont(ZevvPeep8x16);
       i2cDisplay.set1X();
-      i2cDisplay.setCol(1);
-      i2cDisplay.setRow(6);
-      i2cDisplay.print("QRS Start");
+      printBottomLine("QRS Start");
       i2cDisplay.setCol(112);
       i2cDisplay.setInvertMode(pBLinkerOnOff);
       i2cDisplay.setRow(0);
       i2cDisplay.print("  ");
     } else if (iClockMode == CLOCKMODE_STANDALONE_B) {
-      // BPM
-      i2cDisplay.setInvertMode(false);
-      i2cDisplay.setFont(Verdana_digits_24);
-      i2cDisplay.set2X();
-      i2cDisplay.setRow(0);
-      if (fBPM_Cache < 100) {
-        i2cDisplay.setCol(30);
-      } else {
-        i2cDisplay.setCol(15);
-      }
-      i2cDisplay.print(String(fBPM_Cache));
+      drawBPM();
 
       i2cDisplay.setFont(ZevvPeep8x16);
       i2cDisplay.set1X();
-      i2cDisplay.setCol(1);
-      i2cDisplay.setRow(6);
-      i2cDisplay.print("QRS Stop Start");
+      printBottomLine("QRS Stop Start");
       i2cDisplay.setCol(112);
       i2cDisplay.setInvertMode(pBLinkerOnOff);
       i2cDisplay.setRow(0);
@@ -1440,9 +1515,7 @@ void updateDisplay_128x64(bool pClearAll, bool pBLinkerOnOff, bool pClearBPM) {
         i2cDisplay.setCol(1);
         i2cDisplay.setRow(3);
         i2cDisplay.print("from DIN Midi");
-        i2cDisplay.setCol(1);
-        i2cDisplay.setRow(6);
-        i2cDisplay.print("ext.Clk DIN 24");
+        printBottomLine("ext.Clk DIN 24");
         bStaticContentDrawnOnce = true;
       }
       i2cDisplay.setRow(0);
@@ -1462,9 +1535,7 @@ void updateDisplay_128x64(bool pClearAll, bool pBLinkerOnOff, bool pClearBPM) {
         i2cDisplay.setCol(1);
         i2cDisplay.setRow(3);
         i2cDisplay.print("from USB Midi");
-        i2cDisplay.setCol(1);
-        i2cDisplay.setRow(6);
-        i2cDisplay.print("ext.Clk USB 24");
+        printBottomLine("ext.Clk USB 24");
         bStaticContentDrawnOnce = true;
       }
       i2cDisplay.setRow(0);
@@ -1484,12 +1555,11 @@ void updateDisplay_128x64(bool pClearAll, bool pBLinkerOnOff, bool pClearBPM) {
       bStaticContentDrawnOnce = true;
     }
     
-    if (iQuantizeRestartOffset < 100) {
-      i2cDisplay.setCol(30);
-    } else {
-      i2cDisplay.setCol(15);
-    }
-    i2cDisplay.print(String(iQuantizeRestartOffset));
+    i2cDisplay.setRow(3);
+    uint8_t col = (iQuantizeRestartOffset < 100) ? 30 : 15;
+    i2cDisplay.setCol(col);
+    i2cDisplay.print(iQuantizeRestartOffset);
+    clearAroundValue(col, 127);
 
   } else if (iConfigChangeMode == CONFIGCHANGE_CLOCKDIVIDER) {
     if (bStaticContentDrawnOnce == false) {
@@ -1502,8 +1572,11 @@ void updateDisplay_128x64(bool pClearAll, bool pBLinkerOnOff, bool pClearBPM) {
       i2cDisplay.set2X();
       bStaticContentDrawnOnce = true;
     }
+    i2cDisplay.setRow(3);
     i2cDisplay.setCol(40);
-    i2cDisplay.print(String("/" + String(CLOCKDIVIDER[iClockDividerIndex])));
+    i2cDisplay.print('/');
+    i2cDisplay.print(CLOCKDIVIDER[iClockDividerIndex]);
+    clearAroundValue(40, 127);
   } else if (iConfigChangeMode == CONFIGCHANGE_BRIGHTNESS) {
     if (bStaticContentDrawnOnce == false) {
       i2cDisplay.setFont(ZevvPeep8x16);
@@ -1515,15 +1588,17 @@ void updateDisplay_128x64(bool pClearAll, bool pBLinkerOnOff, bool pClearBPM) {
       i2cDisplay.set2X();
       bStaticContentDrawnOnce = true;
     }
+    i2cDisplay.setRow(3);
     i2cDisplay.setCol(30);
-    i2cDisplay.print(String(LED_ON) + "  ");
+    i2cDisplay.print(LED_ON);
+    clearAroundValue(30, 127);
   }
 }
 
 
 
 void showUpdateInfo_128x64() {
-  i2cDisplay.clear();
+  clearDisplay();
   i2cDisplay.setFont(ZevvPeep8x16);
   i2cDisplay.set2X();
   i2cDisplay.println("ClockBox");
