@@ -1,6 +1,7 @@
 {
-  "latest": "3.48",
+  "latest": "3.61",
   "versions": [
+    { "version": "3.61", "file": "clockboxV3-3.61.hex" },
     { "version": "3.48", "file": "clockboxV3-3.48.hex" }
   ]
 }
