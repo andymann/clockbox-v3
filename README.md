@@ -19,6 +19,19 @@ With ClockBox v3, syncing is no longer a problem.
 - Quantized Restart (QRS)
 - 4 clock modes (2 standalone / 2 follow-mode)
 - Open source
+- One-click firmware updates from the browser
+
+## Firmware Update in Your Browser
+
+Keep your ClockBox up to date without installing anything:
+
+**👉 [Open the ClockBox v3 Web Updater](https://andymann.github.io/clockbox-v3/webflash/)**
+
+1. Unplug the ClockBox, hold **STOP**, plug it in, then release STOP (the LEDs turn red and the display shows "UpdateMode").
+2. Open the Web Updater in desktop **Chrome**, **Edge** or **Firefox 151+**.
+3. Click **Update firmware** and select the ClockBox.
+
+See [Firmware Update](#firmware-update) for details and other options.
 
 ---
 
