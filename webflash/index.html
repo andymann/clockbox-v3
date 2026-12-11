@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClockBox v3 Firmware Update</title>
+<style>
+  :root { --fg:#1d1d1f; --muted:#6e6e73; --bg:#f5f5f7; --card:#fff; --accent:#e8a400; --ok:#1f8a3b; --err:#c62828; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg:#f5f5f7; --muted:#a1a1a6; --bg:#111; --card:#1c1c1e; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width:560px; margin:40px auto; padding:0 16px; }
+  h1 { font-size:1.6rem; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 24px; }
+  .card { background:var(--card); border-radius:14px; padding:20px 22px; margin-bottom:16px; box-shadow:0 1px 3px rgba(0,0,0,.08); }
+  ol { margin:0; padding-left:1.3em; }
+  li { margin:4px 0; }
+  label { font-weight:600; display:block; margin-bottom:6px; }
+  select, input[type=file] { width:100%; font:inherit; padding:8px; border-radius:8px; border:1px solid #8884; background:transparent; color:inherit; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:14px 18px; width:100%; cursor:pointer; background:var(--accent); color:#000; }
+  button:disabled { opacity:.5; cursor:default; }
+  button.secondary { background:#8882; color:var(--fg); margin-top:10px; }
+  progress { width:100%; height:12px; margin-top:14px; accent-color:var(--accent); }
+  #status { margin-top:10px; font-weight:600; min-height:1.5em; }
+  #status.ok { color:var(--ok); } #status.err { color:var(--err); }
+  details { margin-top:12px; color:var(--muted); }
+  pre { font-size:12px; white-space:pre-wrap; max-height:200px; overflow:auto; margin:8px 0 0; }
+  .warn { border-left:4px solid var(--err); }
+  .hidden { display:none; }
+  a { color:inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>ClockBox v3 Firmware Update</h1>
+  <p class="sub">Update your ClockBox straight from the browser. Nothing to install.</p>
+
+  <div id="unsupported" class="card warn hidden">
+    <strong>Your browser can't talk to USB serial devices.</strong>
+    Use desktop <b>Chrome</b>, <b>Edge</b> or <b>Firefox 151+</b>, or use the
+    <a href="https://github.com/Andymann/clockbox-v3#firmware-update">command-line update scripts</a>.
+  </div>
+
+  <div class="card">
+    <ol>
+      <li>Unplug the ClockBox.</li>
+      <li>Hold <b>STOP</b>, plug in the USB cable, then release STOP.</li>
+      <li>Check that the LEDs are red and the display shows <b>UpdateMode</b>.</li>
+      <li>Click <b>Update firmware</b> and select the ClockBox in the popup.</li>
+    </ol>
+  </div>
+
+  <div class="card">
+    <label for="version">Firmware</label>
+    <select id="version"><option>Loading…</option></select>
+    <input id="file" type="file" accept=".hex" class="hidden" style="margin-top:8px">
+
+    <div style="margin-top:16px">
+      <button id="go">Update firmware</button>
+      <button id="pickBoot" class="secondary hidden">Select the ClockBox again (bootloader)</button>
+    </div>
+    <progress id="bar" value="0" max="1" class="hidden"></progress>
+    <div id="status"></div>
+    <details>
+      <summary>Details</summary>
+      <pre id="log"></pre>
+    </details>
+  </div>
+</main>
+
+<script type="module">
+import { parseIntelHex, resetToBootloader, Avr109, CLOCKBOX_FILTERS } from './flasher.js';
+
+const $ = (id) => document.getElementById(id);
+const FIRMWARE_DIR = '../firmware/';
+const LOCAL = '__local__';
+
+function log(msg) { $('log').textContent += msg + '\n'; $('log').scrollTop = 1e9; }
+function status(msg, cls = '') { $('status').textContent = msg; $('status').className = cls; log(msg); }
+
+if (!('serial' in navigator)) {
+  $('unsupported').classList.remove('hidden');
+  $('go').disabled = true;
+}
+
+// ---- firmware list ----
+async function loadManifest() {
+  const sel = $('version');
+  sel.innerHTML = '';
+  try {
+    const r = await fetch(FIRMWARE_DIR + 'manifest.json', { cache: 'no-cache' });
+    if (!r.ok) throw new Error(r.status);
+    const m = await r.json();
+    for (const v of m.versions) {
+      const o = new Option(`v${v.version}${v.version === m.latest ? ' (latest)' : ''}`, v.file);
+      if (v.version === m.latest) o.selected = true;
+      sel.add(o);
+    }
+  } catch (e) {
+    log('Could not load firmware list: ' + e.message);
+  }
+  sel.add(new Option('Local .hex file…', LOCAL));
+  sel.onchange = () => $('file').classList.toggle('hidden', sel.value !== LOCAL);
+  sel.onchange();
+}
+loadManifest();
+
+async function loadImage() {
+  const sel = $('version');
+  let text;
+  if (sel.value === LOCAL) {
+    const f = $('file').files[0];
+    if (!f) throw new Error('Choose a .hex file first');
+    text = await f.text();
+  } else {
+    const r = await fetch(FIRMWARE_DIR + sel.value, { cache: 'no-cache' });
+    if (!r.ok) throw new Error(`Download failed (${r.status})`);
+    text = await r.text();
+  }
+  return parseIntelHex(text);
+}
+
+// ---- port handling ----
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const vidOk = (info) => CLOCKBOX_FILTERS.some((f) => f.usbVendorId === info.usbVendorId);
+// Arduino-style bootloaders use the app PID with the top bit cleared (0x8036 -> 0x0036).
+const isBootloaderPid = (pid) => pid !== undefined && (pid & 0x8000) === 0;
+
+// Waits for a bootloader port we already have permission for. Resolves null on timeout.
+async function findBootloaderPort(appPid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    for (const p of await navigator.serial.getPorts()) {
+      const info = p.getInfo();
+      if (vidOk(info) && info.usbProductId !== appPid && isBootloaderPid(info.usbProductId)) return p;
+    }
+    await sleep(150);
+  }
+  return null;
+}
+
+// Asks the user to pick the bootloader port (first run only; the browser remembers it).
+function askForBootloaderPort() {
+  return new Promise((resolve, reject) => {
+    const btn = $('pickBoot');
+    btn.classList.remove('hidden');
+    status('One more click: your browser needs permission for the ClockBox bootloader. Click the button below and select the ClockBox. You have a few seconds.');
+    const timer = setTimeout(() => { btn.classList.add('hidden'); reject(new Error('Bootloader timed out. Unplug the ClockBox and try again; next time only one click is needed.')); }, 7000);
+    btn.onclick = async () => {
+      try {
+        const p = await navigator.serial.requestPort({ filters: CLOCKBOX_FILTERS });
+        clearTimeout(timer);
+        btn.classList.add('hidden');
+        resolve(p);
+      } catch (e) {
+        clearTimeout(timer);
+        btn.classList.add('hidden');
+        reject(e);
+      }
+    };
+  });
+}
+
+// ---- main flow ----
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  $('bar').classList.add('hidden');
+  $('log').textContent = '';
+  let boot;
+  try {
+    const image = await loadImage();
+    log(`Firmware image: ${image.length} bytes`);
+
+    const port = await navigator.serial.requestPort({ filters: CLOCKBOX_FILTERS });
+    const info = port.getInfo();
+    log(`Selected USB ${info.usbVendorId?.toString(16)}:${info.usbProductId?.toString(16)}`);
+
+    if (isBootloaderPid(info.usbProductId)) {
+      boot = port; // already sitting in the bootloader
+    } else {
+      status('Restarting ClockBox into bootloader…');
+      await resetToBootloader(port);
+      boot = await findBootloaderPort(info.usbProductId, 2000) || await askForBootloaderPort();
+    }
+
+    status('Connecting to bootloader…');
+    const avr = new Avr109(boot, log);
+    await sleep(300);
+    await avr.open();
+    try {
+      $('bar').classList.remove('hidden');
+      await avr.flash(image, (frac, phase) => {
+        $('bar').value = frac;
+        $('status').textContent = `${phase}… ${Math.round(frac * 100)}%`;
+      });
+    } finally {
+      await avr.close();
+    }
+    status('Update complete. The ClockBox restarts with the new firmware.', 'ok');
+  } catch (e) {
+    if (e.name === 'NotFoundError') status('No device selected.', 'err');
+    else status('Update failed: ' + e.message, 'err');
+  } finally {
+    $('go').disabled = false;
+  }
+};
+</script>
+</body>
+</html>
