@@ -21,7 +21,9 @@
   select, input[type=file] { width:100%; font:inherit; padding:8px; border-radius:8px; border:1px solid #8884; background:transparent; color:inherit; }
   button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:14px 18px; width:100%; cursor:pointer; background:var(--accent); color:#000; }
   button:disabled { opacity:.5; cursor:default; }
-  button.secondary { background:#8882; color:var(--fg); margin-top:10px; }
+  #pickBoot { background:#0a6cff; color:#fff; font-size:1.1rem; padding:18px; box-shadow:0 0 0 0 rgba(10,108,255,.7); animation:pulse 1.2s infinite; }
+  @keyframes pulse { 0% { box-shadow:0 0 0 0 rgba(10,108,255,.7); } 70% { box-shadow:0 0 0 14px rgba(10,108,255,0); } 100% { box-shadow:0 0 0 0 rgba(10,108,255,0); } }
+  .blue { color:#0a6cff; }
   progress { width:100%; height:12px; margin-top:14px; accent-color:var(--accent); }
   #status { margin-top:10px; font-weight:600; min-height:1.5em; }
   #status.ok { color:var(--ok); } #status.err { color:var(--err); }
@@ -49,6 +51,7 @@
       <li>Hold <b>STOP</b>, plug in the USB cable, then release STOP.</li>
       <li>Check that the LEDs are red and the display shows <b>UpdateMode</b>.</li>
       <li>Click <b>Update firmware</b> and select the ClockBox in the popup.</li>
+      <li><b>First time only:</b> a <b class="blue">blue button</b> appears. Click it right away and select the ClockBox <b>again</b> (it now shows up as a bootloader). Your browser remembers this, so future updates need just one click.</li>
     </ol>
   </div>
 
@@ -59,7 +62,7 @@
 
     <div style="margin-top:16px">
       <button id="go">Update firmware</button>
-      <button id="pickBoot" class="secondary hidden">Select the ClockBox again (bootloader)</button>
+      <button id="pickBoot" class="hidden">Click here and select the ClockBox again</button>
     </div>
     <progress id="bar" value="0" max="1" class="hidden"></progress>
     <div id="status"></div>
@@ -145,18 +148,34 @@ async function findBootloaderPort(appPid, timeoutMs) {
 function askForBootloaderPort() {
   return new Promise((resolve, reject) => {
     const btn = $('pickBoot');
+    let left = 60;
+    const label = () => { btn.textContent = `Click here and select the ClockBox again (${left}s)`; };
+    label();
+    $('go').classList.add('hidden');
     btn.classList.remove('hidden');
-    status('One more click: your browser needs permission for the ClockBox bootloader. Click the button below and select the ClockBox. You have a few seconds.');
-    const timer = setTimeout(() => { btn.classList.add('hidden'); reject(new Error('Bootloader timed out. Unplug the ClockBox and try again; next time only one click is needed.')); }, 7000);
+    btn.focus();
+    btn.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    status('First-time setup: click the blue button and select the ClockBox again.');
+    const done = () => { clearInterval(tick); btn.classList.add('hidden'); $('go').classList.remove('hidden'); };
+    const tick = setInterval(() => {
+      left--;
+      if (left > 0) return label();
+      done();
+      reject(new Error('Bootloader timed out. Unplug the ClockBox, enter Update Mode again and retry. Click the blue button as soon as it appears.'));
+    }, 1000);
     btn.onclick = async () => {
+      clearInterval(tick); // stop the countdown while the browser's chooser is open
       try {
         const p = await navigator.serial.requestPort({ filters: CLOCKBOX_FILTERS });
-        clearTimeout(timer);
-        btn.classList.add('hidden');
+        done();
+        if (!isBootloaderPid(p.getInfo().usbProductId)) {
+          // The bootloader only waits ~8 s before restarting the normal firmware.
+          reject(new Error('The ClockBox had already left the bootloader. Enter Update Mode again, retry, and click the blue button within a few seconds.'));
+          return;
+        }
         resolve(p);
       } catch (e) {
-        clearTimeout(timer);
-        btn.classList.add('hidden');
+        done();
         reject(e);
       }
     };

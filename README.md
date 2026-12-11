@@ -30,6 +30,7 @@ Keep your ClockBox up to date without installing anything:
 1. Unplug the ClockBox, hold **STOP**, plug it in, then release STOP (the LEDs turn red and the display shows "UpdateMode").
 2. Open the Web Updater in desktop **Chrome**, **Edge** or **Firefox 151+**.
 3. Click **Update firmware** and select the ClockBox.
+4. **First time only:** a **blue button** appears. Click it right away and select the ClockBox again.
 
 See [Firmware Update](#firmware-update) for details and other options.
 
@@ -246,7 +247,7 @@ The device is now ready to receive a new firmware upload. MIDI output is silence
 
 Open the **[ClockBox v3 Web Updater](https://andymann.github.io/clockbox-v3/webflash/)** in desktop Chrome, Edge or Firefox (151 or newer), put the ClockBox into Update Mode (see above), click **Update firmware** and select the ClockBox. Nothing to install.
 
-The first time, your browser asks a second time for permission, because the bootloader shows up as a separate USB device. After that, an update takes one click.
+**First time only:** after the first click, a **blue button** appears on the page. Click it right away and select the ClockBox again. Your browser needs a second permission because the bootloader shows up as a separate USB device. After that, an update takes one click.
 
 After uploading, power-cycle the device normally.
 
