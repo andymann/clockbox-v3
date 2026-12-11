@@ -51,7 +51,7 @@
       <li>Hold <b>STOP</b>, plug in the USB cable, then release STOP.</li>
       <li>Check that the LEDs are red and the display shows <b>UpdateMode</b>.</li>
       <li>Click <b>Update firmware</b> and select the ClockBox in the popup.</li>
-      <li><b>First time only:</b> a <b class="blue">blue button</b> appears. Click it right away and select the ClockBox <b>again</b> (it now shows up as a bootloader). Your browser remembers this, so future updates need just one click.</li>
+      <li>A <b class="blue">blue button</b> appears. <b>Within 8 seconds</b>, click it and select the ClockBox <b>again</b>. The ClockBox has restarted into its bootloader, which shows up as a separate device and only waits 8 seconds before returning to normal operation.</li>
     </ol>
   </div>
 
@@ -144,18 +144,18 @@ async function findBootloaderPort(appPid, timeoutMs) {
   return null;
 }
 
-// Asks the user to pick the bootloader port (first run only; the browser remembers it).
+// Asks the user to pick the bootloader port; Caterina waits only ~8 s.
 function askForBootloaderPort() {
   return new Promise((resolve, reject) => {
     const btn = $('pickBoot');
-    let left = 60;
+    let left = 8;
     const label = () => { btn.textContent = `Click here and select the ClockBox again (${left}s)`; };
     label();
     $('go').classList.add('hidden');
     btn.classList.remove('hidden');
     btn.focus();
     btn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    status('First-time setup: click the blue button and select the ClockBox again.');
+    status('Within 8 seconds: click the blue button and select the ClockBox again.');
     const done = () => { clearInterval(tick); btn.classList.add('hidden'); $('go').classList.remove('hidden'); };
     const tick = setInterval(() => {
       left--;

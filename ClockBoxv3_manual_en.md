@@ -241,7 +241,7 @@ The device is now ready to receive a new firmware upload. MIDI output is silence
 
 Open the **[ClockBox v3 Web Updater](https://andymann.github.io/clockbox-v3/webflash/)** in desktop Chrome, Edge or Firefox (151 or newer), put the ClockBox into Update Mode (see above), click **Update firmware** and select the ClockBox. Nothing to install.
 
-**First time only:** after the first click, a **blue button** appears on the page. Click it right away and select the ClockBox again. Your browser needs a second permission because the bootloader shows up as a separate USB device. After that, an update takes one click.
+After the first click, the ClockBox restarts into its bootloader and a **blue button** appears on the page. **Within 8 seconds**, click it and select the ClockBox again. The bootloader shows up as a separate USB device, so the browser needs a second permission, and it only waits 8 seconds before returning to normal operation. If you miss the window, enter Update Mode again and retry.
 
 ### Flashing a Prebuilt Firmware
 
